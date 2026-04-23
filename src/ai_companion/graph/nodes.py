@@ -1,0 +1,208 @@
+import logging
+import os
+from uuid import uuid4
+
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
+from langchain_core.runnables import RunnableConfig
+
+from ai_companion.graph.state import AICompanionState
+from ai_companion.graph.utils.chains import (
+    get_character_response_chain,
+    get_router_chain,
+)
+from ai_companion.graph.utils.helpers import (
+    get_chat_model,
+    get_text_to_image_module,
+    get_text_to_speech_module,
+)
+from ai_companion.modules.memory.long_term.memory_manager import get_memory_manager
+from ai_companion.modules.schedules.context_generation import ScheduleContextGenerator
+from ai_companion.settings import settings
+
+logger = logging.getLogger(__name__)
+
+
+async def router_node(state: AICompanionState):
+    logger.info("node=router_node event=start messages=%s", len(state.get("messages", [])))
+    chain = get_router_chain()
+    response = await chain.ainvoke({"messages": state["messages"][-settings.ROUTER_MESSAGES_TO_ANALYZE :]})
+    logger.info("node=router_node event=end workflow=%s", response.response_type)
+    return {"workflow": response.response_type}
+
+
+def context_injection_node(state: AICompanionState):
+    logger.info("node=context_injection_node event=start")
+    schedule_context = ScheduleContextGenerator.get_current_activity()
+    if schedule_context != state.get("current_activity", ""):
+        apply_activity = True
+    else:
+        apply_activity = False
+    logger.info(
+        "node=context_injection_node event=end apply_activity=%s current_activity_set=%s",
+        apply_activity,
+        bool(schedule_context),
+    )
+    return {"apply_activity": apply_activity, "current_activity": schedule_context}
+
+
+async def conversation_node(state: AICompanionState, config: RunnableConfig):
+    logger.info(
+        "node=conversation_node event=start messages=%s summary_len=%s memory_ctx_len=%s",
+        len(state.get("messages", [])),
+        len(state.get("summary", "") or ""),
+        len(state.get("memory_context", "") or ""),
+    )
+    current_activity = ScheduleContextGenerator.get_current_activity()
+    memory_context = state.get("memory_context", "")
+
+    chain = get_character_response_chain(state.get("summary", ""))
+
+    response = await chain.ainvoke(
+        {
+            "messages": state["messages"],
+            "current_activity": current_activity,
+            "memory_context": memory_context,
+        },
+        config,
+    )
+    logger.info("node=conversation_node event=end")
+    return {"messages": AIMessage(content=response)}
+
+
+async def image_node(state: AICompanionState, config: RunnableConfig):
+    logger.info(
+        "node=image_node event=start messages=%s summary_len=%s memory_ctx_len=%s",
+        len(state.get("messages", [])),
+        len(state.get("summary", "") or ""),
+        len(state.get("memory_context", "") or ""),
+    )
+    current_activity = ScheduleContextGenerator.get_current_activity()
+    memory_context = state.get("memory_context", "")
+
+    chain = get_character_response_chain(state.get("summary", ""))
+    text_to_image_module = get_text_to_image_module()
+
+    scenario = await text_to_image_module.create_scenario(state["messages"][-5:])
+    os.makedirs("generated_images", exist_ok=True)
+    img_path = f"generated_images/image_{str(uuid4())}.png"
+    await text_to_image_module.generate_image(scenario.image_prompt, img_path)
+
+    # Inject the image prompt information as an AI message
+    scenario_message = HumanMessage(content=f"<image attached by Ava generated from prompt: {scenario.image_prompt}>")
+    updated_messages = state["messages"] + [scenario_message]
+
+    response = await chain.ainvoke(
+        {
+            "messages": updated_messages,
+            "current_activity": current_activity,
+            "memory_context": memory_context,
+        },
+        config,
+    )
+
+    logger.info("node=image_node event=end image_path=%s", img_path)
+    return {"messages": AIMessage(content=response), "image_path": img_path}
+
+
+async def audio_node(state: AICompanionState, config: RunnableConfig):
+    logger.info(
+        "node=audio_node event=start messages=%s summary_len=%s memory_ctx_len=%s",
+        len(state.get("messages", [])),
+        len(state.get("summary", "") or ""),
+        len(state.get("memory_context", "") or ""),
+    )
+    current_activity = ScheduleContextGenerator.get_current_activity()
+    memory_context = state.get("memory_context", "")
+
+    chain = get_character_response_chain(state.get("summary", ""))
+    text_to_speech_module = get_text_to_speech_module()
+
+    response = await chain.ainvoke(
+        {
+            "messages": state["messages"],
+            "current_activity": current_activity,
+            "memory_context": memory_context,
+        },
+        config,
+    )
+    output_audio = await text_to_speech_module.synthesize(response)
+
+    logger.info("node=audio_node event=end audio_bytes=%s", len(output_audio or b""))
+    return {"messages": response, "audio_buffer": output_audio}
+
+
+async def summarize_conversation_node(state: AICompanionState):
+    logger.info(
+        "node=summarize_conversation_node event=start messages=%s",
+        len(state.get("messages", [])),
+    )
+    model = get_chat_model()
+    summary = state.get("summary", "")
+
+    if summary:
+        summary_message = (
+            f"This is summary of the conversation to date between Ava and the user: {summary}\n\n"
+            "Extend the summary by taking into account the new messages above:"
+        )
+    else:
+        summary_message = (
+            "Create a summary of the conversation above between Ava and the user. "
+            "The summary must be a short description of the conversation so far, "
+            "but that captures all the relevant information shared between Ava and the user:"
+        )
+
+    messages = state["messages"] + [HumanMessage(content=summary_message)]
+    response = await model.ainvoke(messages)
+
+    delete_messages = [RemoveMessage(id=m.id) for m in state["messages"][: -settings.TOTAL_MESSAGES_AFTER_SUMMARY]]
+    logger.info("node=summarize_conversation_node event=end summary_len=%s", len(response.content or ""))
+    return {"summary": response.content, "messages": delete_messages}
+
+
+async def memory_extraction_node(state: AICompanionState):
+    """Extract and store important information from the last message."""
+    if not state["messages"]:
+        return {}
+
+    logger.info("node=memory_extraction_node event=start")
+    memory_manager = get_memory_manager()
+    await memory_manager.extract_and_store_memories(state["messages"][-1])
+    logger.info("node=memory_extraction_node event=end")
+    return {}
+
+
+def memory_injection_node(state: AICompanionState):
+    """Retrieve and inject relevant memories into the character card."""
+    logger.info("node=memory_injection_node event=start")
+    memory_manager = get_memory_manager()
+
+    # Get relevant memories based on recent conversation
+    recent_context = " ".join([m.content for m in state["messages"][-3:]])
+    memories = memory_manager.get_relevant_memories(recent_context)
+    logger.info("node=memory_injection_node event=memories_retrieved count=%d", len(memories))
+    memory_context = memory_manager.format_memories_for_prompt(memories)
+
+    logger.info(
+        "node=memory_injection_node event=end memory_ctx_len=%s",
+        len(memory_context or ""),
+    )
+    return {"memory_context": memory_context}
+
+def debug_node(state: AICompanionState):
+    logger.info("node=debug_node event=start messages=%s", len(state.get("messages", [])))
+
+    message_count=len(state.get("messages", []))
+    summary_length=len(state.get("summary", "") or "")
+    memory_context_length=len(state.get("memory_context", "") or "")
+    current_activity=ScheduleContextGenerator.get_current_activity()
+
+    debug_text = (
+    "DEBUG\n"
+    f"- messages: {message_count}\n"
+    f"- summary_len: {summary_length}\n"
+    f"- memory_ctx_len: {memory_context_length}\n"
+    f"- current_activity_set: {bool(current_activity)}"
+    )
+
+    logger.info("node=debug_node event=end")
+    return {"messages": AIMessage(content=debug_text)}
